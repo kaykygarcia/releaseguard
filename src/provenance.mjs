@@ -1,6 +1,6 @@
 const ISSUER = 'https://token.actions.githubusercontent.com';
 const SLSA_PROVENANCE = 'https://slsa.dev/provenance/v1';
-const REJECTION = /no attestations? (were )?found|verification failed|failed to verify|policy/i;
+const REJECTION = /no attestations? (were )?found|HTTP 404: Not Found \(\S+\/attestations\/|verification failed|failed to verify|policy/i;
 
 export function provenanceArgs(image, policy) {
   const { repository, signerWorkflow, sourceRef } = policy.provenance;

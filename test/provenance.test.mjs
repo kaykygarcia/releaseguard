@@ -37,5 +37,8 @@ test('distinguishes a rejected verification from a tool failure', async () => {
   const options = (stderr) => ({ run: fakeRun(stderr), bin: 'gh', timeoutMs: 1000 });
 
   assert.equal((await checkProvenance(IMAGE, POLICY, options('Error: no attestations found'))).status, 'fail');
+  const notFound = 'Error: HTTP 404: Not Found (https://api.github.com/repos/kaykygarcia/releaseguard/attestations/sha256:abc?per_page=30)';
+  assert.equal((await checkProvenance(IMAGE, POLICY, options(notFound))).status, 'fail');
+  assert.equal((await checkProvenance(IMAGE, POLICY, options('Error: HTTP 404: Not Found (https://ghcr.io/v2/x/manifests/y)'))).status, 'error');
   assert.equal((await checkProvenance(IMAGE, POLICY, options('dial tcp: i/o timeout'))).status, 'error');
 });
