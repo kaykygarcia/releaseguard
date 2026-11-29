@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CANDIDATE: ghcr.io/${{ github.repository_owner }}/releaseguard-demo
+  APPROVED: ghcr.io/${{ github.repository_owner }}/releaseguard-demo-approved
+
+jobs:
+  build:
+    name: Build candidates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      good: ${{ steps.good.outputs.digest }}
+      vulnerable: ${{ steps.vulnerable.outputs.digest }}
+      unattested: ${{ steps.unattested.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - id: good
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: demo
+          target: good
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ env.CANDIDATE }}:good-${{ github.sha }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.CANDIDATE }}
+          subject-digest: ${{ steps.good.outputs.digest }}
+          push-to-registry: true
+
+      - id: vulnerable
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: demo
+          target: vulnerable
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ env.CANDIDATE }}:vulnerable-${{ github.sha }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.CANDIDATE }}
+          subject-digest: ${{ steps.vulnerable.outputs.digest }}
+          push-to-registry: true
+
+      # Stands in for an image pushed outside the pipeline: same content, no attestation.
+      - id: unattested
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: demo
+          target: good
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          push: true
+          labels: releaseguard.demo=unattested
+          tags: ${{ env.CANDIDATE }}:unattested-${{ github.sha }}
+
+  verify:
+    name: Gate
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: scripts/install-trivy.sh
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ env.CANDIDATE }}@${{ needs.build.outputs.good }}
+        run: |
+          node bin/releaseguard.mjs verify --image "$IMAGE" --policy policy/policy.json \
+            --report report.json --sbom sbom.cdx.json
+          echo "decision=$(jq -r .decision report.json)" >> "$GITHUB_OUTPUT"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: releaseguard-report
+          path: |
+            report.json
+            sbom.cdx.json
+
+  promote:
+    name: Promote approved digest
+    needs: [build, verify]
+    if: needs.verify.outputs.decision == 'APPROVED'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: releaseguard-report
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          DIGEST: ${{ needs.build.outputs.good }}
+        run: |
+          node scripts/assert-approved.mjs report.json "$DIGEST"
+          destination="$APPROVED:${GITHUB_SHA::12}"
+          skopeo copy --preserve-digests "docker://$CANDIDATE@$DIGEST" "docker://$destination"
+          promoted=$(skopeo inspect --format '{{.Digest}}' "docker://$destination")
+          test "$promoted" = "$DIGEST"
+          echo "Promoted \`$DIGEST\` to \`$destination\`" >> "$GITHUB_STEP_SUMMARY"
+
+  scenarios:
+    name: Negative scenarios
+    needs: [build, promote]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: scripts/install-trivy.sh
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GOOD: ${{ needs.build.outputs.good }}
+          VULNERABLE: ${{ needs.build.outputs.vulnerable }}
+          UNATTESTED: ${{ needs.build.outputs.unattested }}
+        run: scripts/scenarios.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scenario-evidence
+          path: evidence/

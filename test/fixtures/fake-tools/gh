@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+import { attestation } from '../../helpers.mjs';
+
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('gh version 0.0.0-fake');
+  process.exit(0);
+}
+
+const digest = args[2].split('@')[1];
+switch (process.env.FAKE_GH ?? 'pass') {
+  case 'pass':
+    console.log(JSON.stringify([attestation(digest)]));
+    break;
+  case 'reject':
+    console.error('Error: no attestations found for subject');
+    process.exit(1);
+  case 'error':
+    console.error('dial tcp: lookup api.github.com: i/o timeout');
+    process.exit(1);
+}

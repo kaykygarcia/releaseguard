@@ -1,0 +1,13 @@
+{
+  "version": "1",
+  "provenance": {
+    "repository": "kaykygarcia/releaseguard",
+    "signerWorkflow": "kaykygarcia/releaseguard/.github/workflows/release.yml",
+    "sourceRef": "refs/heads/main"
+  },
+  "vulnerabilities": {
+    "blockSeverities": ["CRITICAL", "HIGH"],
+    "ignoreUnfixed": false,
+    "exceptions": []
+  }
+}

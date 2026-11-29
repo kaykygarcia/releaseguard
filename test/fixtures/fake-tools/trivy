@@ -1,0 +1,26 @@
+#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+import { LODASH_HIGH, trivyReport } from '../../helpers.mjs';
+
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log(JSON.stringify({ Version: '0.0.0-fake' }));
+  process.exit(0);
+}
+
+const mode = process.env.FAKE_TRIVY ?? 'clean';
+if (mode === 'error') {
+  console.error('FATAL failed to download vulnerability DB');
+  process.exit(1);
+}
+
+const format = args[args.indexOf('--format') + 1];
+const digest = args.at(-1).split('@')[1];
+
+if (format === 'cyclonedx') {
+  writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({ bomFormat: 'CycloneDX', specVersion: '1.6', components: [{ name: 'lodash' }] }));
+} else if (mode === 'badjson') {
+  console.log('{"SchemaVersion": 2,');
+} else {
+  console.log(JSON.stringify(trivyReport(digest, mode === 'vulnerable' ? [LODASH_HIGH] : [])));
+}
