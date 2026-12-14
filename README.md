@@ -1,77 +1,122 @@
 # ReleaseGuard
 
-A security gate for OCI container images. Before an image is promoted, ReleaseGuard checks that it was built by an authorized GitHub Actions workflow, scans it for known vulnerabilities, generates an SBOM and evaluates the results against a versioned policy. Only an approved digest is copied to the release registry.
+A gate for container images. Before an image is promoted or deployed, ReleaseGuard checks that it was built by the GitHub Actions workflow it claims, scans it with Trivy, generates an SBOM and decides against a versioned policy.
 
-## How it works
+Since v0.2 the decision is not just an exit code. It is signed as a [SLSA Verification Summary](https://slsa.dev/spec/v1.1/verification_summary) (VSA), so whoever deploys the image can check it later without trusting the pipeline that ran before. A daily job re-scans approved images and revokes the ones that became vulnerable.
 
-1. The release workflow builds candidate images, pushes them to GHCR and creates a signed build provenance attestation for each attested image using GitHub Artifact Attestations (Sigstore).
-2. The gate job runs `releaseguard verify` against the candidate **digest**. Tags are refused because a tag can be moved after a check.
-3. ReleaseGuard verifies the attestation with `gh attestation verify` and then checks the certificate identity itself: source repository, signer workflow, source ref, OIDC issuer, GitHub-hosted runner and the attested digest.
-4. Trivy scans the image and generates a CycloneDX SBOM. The scan result must reference the same digest that was verified.
-5. The policy decides. The report is written to `report.json` and the exit code is `0` (APPROVED), `1` (REJECTED) or `2` (ERROR).
-6. A separate promotion job, which is the only job with write access to the release package, checks that the report approved this exact digest, copies it with `skopeo copy --preserve-digests` and confirms the digest at the destination.
+## Flow
+
+1. The release workflow builds candidate images, pushes them to GHCR and attests their build provenance with GitHub Artifact Attestations (Sigstore).
+2. The gate ([`gate.yml`](.github/workflows/gate.yml), a reusable workflow) runs `releaseguard verify` on the candidate **digest**. Tags are refused because a tag can move after the check.
+3. ReleaseGuard verifies the provenance attestation and then checks the certificate fields itself: source repository, signer workflow, source ref, OIDC issuer, GitHub-hosted runner and digest.
+4. Trivy scans the image and writes a CycloneDX SBOM. The scan must refer to the same digest that was verified.
+5. The policy decides: `0` APPROVED, `1` REJECTED, `2` ERROR.
+6. APPROVED and REJECTED are written as a VSA (`PASSED` or `FAILED`) and signed. ERROR is never signed.
+7. Promotion copies only an approved digest to the release package. Deploys call `releaseguard check` and refuse a digest without a valid approval.
 
 ```bash
 releaseguard verify \
   --image ghcr.io/kaykygarcia/releaseguard-demo@sha256:<digest> \
   --policy policy/policy.json \
-  --report report.json \
-  --sbom sbom.cdx.json
+  --report report.json --sbom sbom.cdx.json \
+  --vsa vsa.json --verifier-id <workflow ref> --policy-uri <policy url>
 ```
+
+## The signed decision
+
+The VSA records the image digest, the result, the policy file (URL at the gate's commit and its SHA-256), and the versions of ReleaseGuard, `gh`, Trivy and the Trivy database used.
+
+It is signed in the gate's own job, so the Sigstore certificate carries the gate workflow's identity (`job_workflow_ref`), not the caller's. That is why the gate is a reusable workflow: any repository can call it, but none can produce a VSA that looks like it came from `gate.yml@refs/heads/main` without going through it. A workflow that writes its own `vsa.json` and signs it shows up as a different signer and is ignored.
+
+The verifier step runs with the OIDC token variables removed. Only the separate `attest` job can sign.
+
+## Checking before a deploy
+
+```bash
+releaseguard check \
+  --image <registry>/<name>@sha256:<digest> \
+  --attestations-repo kaykygarcia/releaseguard \
+  --signer https://github.com/kaykygarcia/releaseguard/.github/workflows/gate.yml@refs/heads/main \
+  --policy-name academy-preview-api
+```
+
+Exit codes: `0` ALLOW, `1` DENY, `2` ERROR. The rules:
+
+- Only VSAs whose certificate signer matches `--signer` exactly count. Everything else is listed as ignored.
+- The newest trusted VSA wins. A FAILED after a PASSED means revoked; a PASSED after that reinstates it.
+- `--policy-name` refuses an approval made under another policy, so an approval for the demo images cannot be used to deploy something else.
+- `--max-age-days` is optional and refuses old approvals.
+- No VSA found is DENY. A `gh` failure or unreadable output is ERROR, never ALLOW.
+
+[academy-preview-api](https://github.com/kaykygarcia/academy-preview-api) runs this before every preview deploy. It also has an audit mode (`RELEASEGUARD_MODE=audit`) that logs a denial without blocking, which is how I turn it on before enforcing.
+
+## Daily re-evaluation
+
+An approval is only as good as the vulnerability database it was checked against. [`reevaluate.yml`](.github/workflows/reevaluate.yml) runs every day on each digest in the approved package and calls the same gate with `sign: changed`, which signs only when the verdict differs from the newest VSA. A digest that now fails gets a FAILED VSA and `check` starts denying it. Denied digests go into one issue, rewritten on every run and closed when the list is empty.
+
+Nothing is deleted from the registry. Revoking is a newer signed statement, not a cleanup.
 
 ## Policy
 
-[`policy/policy.json`](policy/policy.json) defines the allowed repository, signer workflow and source ref, the severities that block a release, whether unfixed findings are ignored, and vulnerability exceptions. An exception requires an `id`, a `reason` and an `expires` date; once it expires the finding blocks again.
+[`policy/policy.json`](policy/policy.json) sets the allowed repository, signer workflow and source ref, which severities block, whether unfixed findings are ignored, and exceptions. An exception needs an `id`, a `reason` and an `expires` date. After it expires the finding blocks again.
 
-The report records the policy version and the SHA-256 of the policy file, so a decision can be traced to the exact rules that produced it.
+There is one file per consumer. [`policy/academy-preview-api.json`](policy/academy-preview-api.json) expects images attested by that repository's preview workflow.
 
-## Decisions and failure handling
+## Failure handling
 
 - Any failed check rejects the image.
-- A check that could not finish is an error, not an approval: missing tool, timeout, network failure, malformed JSON, or a scan report that refers to a different digest.
-- REJECTED and ERROR are kept separate so a broken pipeline is not confused with a bad image. Both stop promotion.
+- A check that could not finish is ERROR: missing tool, timeout, network failure, malformed JSON, a scan for a different digest.
+- REJECTED and ERROR stay separate so a broken pipeline is not confused with a bad image. Both stop promotion. Only REJECTED is signed.
 
 ## Scenarios
 
-The `Negative scenarios` job runs on every release and fails if any case behaves differently from the table. Its reports and logs are uploaded as the `scenario-evidence` artifact.
+The `Negative scenarios` job runs on every release and fails if any case behaves differently from the table. Reports and logs are uploaded as `scenario-evidence`.
 
 | Scenario | Expected |
 |---|---|
-| Attested image from the release workflow, no blocking findings | APPROVED, same digest found in the release package |
+| Attested image from the release workflow, no blocking findings | APPROVED, same digest in the release package |
 | Attested image with a vulnerable dependency (lodash 4.17.20) | REJECTED by the vulnerability check |
 | Same content pushed without an attestation | REJECTED by the provenance check |
 | Reference by tag instead of digest | ERROR |
 | Scanner failure | ERROR |
-| Promotion with a rejected report, or with a digest other than the approved one | Refused |
+| Promotion with a rejected report or another digest | Refused |
 | Rejected digests in the release package | Not present |
+| `check` on the approved digest | ALLOW |
+| `check` on the rejected digest | DENY |
+| `check` on a digest that was never gated | DENY |
+| `check` expecting another signer | DENY |
 
-The vulnerable image only contains lodash's `package.json`; nothing executable was added. Findings depend on Trivy's vulnerability database at scan time.
+The vulnerable image only contains lodash's `package.json`; nothing executable was added. Findings depend on Trivy's database at scan time.
 
 ## Security decisions
 
-- Each job gets only the permissions it needs. Only the build job can request an OIDC token and write attestations; only the promotion job can write to the release package; the gate has read access.
+- Each job gets only the permissions it needs. Only the build job and the gate's `attest` job can sign. Only the promotion job can write to the release package.
 - Candidate images are never executed. Trivy reads their layers.
-- The gate runs on pushes to `main` and manual dispatch, never on pull requests. Pull requests only run unit tests without write permissions.
+- Pull requests only run unit tests, without write permissions. The gate runs on pushes to `main`, manual dispatch, the daily schedule and calls from consumers.
 - Third-party actions are pinned to commit SHAs. Trivy is downloaded directly and checked against a pinned SHA-256 instead of using `trivy-action` or `setup-trivy`, whose tags were hijacked in March 2026 ([GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)).
 - The CLI has no npm dependencies.
 
 ## Limitations
 
-This is a learning project. Provenance shows which workflow built an image, not that the code it built is safe. A vulnerability scan only finds known vulnerabilities in packages Trivy can identify, and an SBOM is an inventory, not a security assessment.
+This is a study project. These are the parts I know are weak:
 
-The gate does not control who can push to `main` or change the policy: branch protection is what makes the policy trustworthy. Anyone with write access to the release package outside this workflow can bypass the gate. Promotion copies the image only; attestations and signatures are not copied to the release package. Images are single-platform (`linux/amd64`) and there is no retention policy for old candidate tags.
-
-The release target is GHCR. Promotion to Amazon ECR through AWS OIDC is planned as the next step.
+- Provenance says which workflow built the image, not that the code is safe. Trivy only finds known vulnerabilities in packages it can identify. An SBOM is an inventory, not an assessment.
+- Branch protection on `main` is what makes the policy and the gate trustworthy. The gate cannot stop someone with write access from changing either.
+- Anyone with write access to the release package can push outside the gate. `check` catches that only where a deploy actually calls it.
+- VSAs live in GitHub's attestation store, found by digest. They are not copied to the registry as OCI referrers, so a consumer needs GitHub API access to check.
+- With `sign: changed`, an image that keeps passing is not re-signed, so `--max-age-days` and the daily re-evaluation do not combine well yet.
+- In academy-preview-api only previews are gated; deploys from `main` are not yet. Preview images are not re-evaluated because they only live as long as a pull request.
+- Single platform (`linux/amd64`), no retention policy for old candidate tags.
 
 ## Local use
 
-Run the tests with `npm test`. They use fake `gh` and `trivy` executables to cover approval, rejection, tool failures and exit codes without network access.
+`npm test` runs the tests with fake `gh` and `trivy` executables: approval, rejection, tool failures, VSA evaluation and exit codes, without network access.
 
-To check a real image, install `gh` (authenticated) and Trivy, then run the command above. `RELEASEGUARD_GH_BIN` and `RELEASEGUARD_TRIVY_BIN` override the executables.
+For a real image, install `gh` (authenticated) and Trivy. `RELEASEGUARD_GH_BIN` and `RELEASEGUARD_TRIVY_BIN` override the executables.
 
-## Implementation references
+## Files
 
-- [Release workflow](.github/workflows/release.yml)
-- [CLI](bin/releaseguard.mjs) and [checks](src)
+- [Gate](.github/workflows/gate.yml), [release](.github/workflows/release.yml) and [re-evaluation](.github/workflows/reevaluate.yml) workflows
+- [CLI](bin/releaseguard.mjs), [checks](src) and [VSA handling](src/vsa.mjs)
 - [Negative scenarios](scripts/scenarios.sh)
 - [Demo images](demo/Dockerfile)
