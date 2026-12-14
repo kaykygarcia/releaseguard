@@ -108,6 +108,7 @@ test('check exits 0 for an approval, 1 for a revoked or missing VSA, 2 for bad i
   assert.equal((await check({ FAKE_VSA: 'passed' })).code, 0);
   assert.equal((await check({ FAKE_VSA: 'revoked' })).code, 1);
   assert.equal((await check({ FAKE_VSA: 'none' })).code, 1);
+  assert.equal((await check({ FAKE_VSA: 'provenance' })).code, 1);
   assert.equal((await check({ FAKE_VSA: 'passed' }, ['--policy-name', 'academy-preview-api'])).code, 1);
   assert.equal((await check({}, ['--max-age-days', 'zero'])).code, 2);
 });

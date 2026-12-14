@@ -7,21 +7,36 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 
+import { readFileSync } from 'node:fs';
+
+// gh api repos/<repo>/attestations/<digest>: the unfiltered listing, as GitHub returns it.
+if (args[0] === 'api') {
+  const digest = /attestations\/(sha256:[a-f0-9]{64})/.exec(args[1])[1];
+  const later = { timeVerified: '2026-12-15T10:00:00.000Z' };
+  const results = {
+    passed: [vsa(digest)],
+    revoked: [vsa(digest), vsa(digest, { ...later, result: 'FAILED' })],
+    provenance: [],
+  }[process.env.FAKE_VSA ?? 'passed'];
+  if (!results) {
+    console.error('gh: Not Found (HTTP 404)');
+    process.exit(1);
+  }
+  const bundle = (result) => ({
+    dsseEnvelope: { payload: Buffer.from(JSON.stringify(result.verificationResult.statement)).toString('base64') },
+    fakeResult: result,
+  });
+  const provenance = attestation(digest);
+  console.log(JSON.stringify({ attestations: [...results, provenance].map((result) => ({ bundle: bundle(result) })) }));
+  process.exit(0);
+}
+
 const digest = args[2].split('@')[1];
 
-if (args[args.indexOf('--predicate-type') + 1] === 'https://slsa.dev/verification_summary/v1') {
-  const later = { timeVerified: '2026-12-15T10:00:00.000Z' };
-  switch (process.env.FAKE_VSA ?? 'passed') {
-    case 'passed':
-      console.log(JSON.stringify([vsa(digest)]));
-      break;
-    case 'revoked':
-      console.log(JSON.stringify([vsa(digest), vsa(digest, { ...later, result: 'FAILED' })]));
-      break;
-    case 'none':
-      console.error('Error: no attestations found for subject');
-      process.exit(1);
-  }
+// gh attestation verify --bundle: verifies only what is in the file.
+if (args.includes('--bundle')) {
+  const lines = readFileSync(args[args.indexOf('--bundle') + 1], 'utf8').trim().split('\n');
+  console.log(JSON.stringify(lines.map((line) => JSON.parse(line).fakeResult)));
   process.exit(0);
 }
 

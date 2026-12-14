@@ -1,6 +1,10 @@
 // Verification Summary Attestation (SLSA VSA v1): the gate's decision, signed and bound to the digest.
 // https://slsa.dev/spec/v1.0/verification_summary
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 export const VSA_PREDICATE = 'https://slsa.dev/verification_summary/v1';
 
 const ISSUER = 'https://token.actions.githubusercontent.com';
@@ -33,17 +37,38 @@ function withoutNulls(object = {}) {
   return Object.fromEntries(Object.entries(object).filter(([, value]) => typeof value === 'string'));
 }
 
-export function vsaArgs(image, { attestationsRepo, signer }) {
+// GitHub's attestations API only filters by the predicate types it knows, and the VSA is not one of
+// them (HTTP 422). So the attestations are listed unfiltered, the VSA bundles are picked out here,
+// and gh verifies those bundles: signature, certificate identity and predicate type.
+export function listArgs(image, { attestationsRepo }) {
+  return ['api', `repos/${attestationsRepo}/attestations/${image.digest}?per_page=100`];
+}
+
+export function vsaArgs(image, { attestationsRepo, signer, bundlePath }) {
   return [
     'attestation', 'verify', `oci://${image.ref}`,
+    '--bundle', bundlePath,
     '--repo', attestationsRepo,
     '--signer-repo', signerRepository(signer),
     '--cert-oidc-issuer', ISSUER,
     '--predicate-type', VSA_PREDICATE,
     '--deny-self-hosted-runners',
-    '--limit', '100',
     '--format', 'json',
   ];
+}
+
+export function vsaBundles(listing) {
+  return (listing?.attestations ?? [])
+    .map((attestation) => attestation?.bundle)
+    .filter((bundle) => bundle && predicateTypeOf(bundle) === VSA_PREDICATE);
+}
+
+function predicateTypeOf(bundle) {
+  try {
+    return JSON.parse(Buffer.from(bundle.dsseEnvelope?.payload ?? '', 'base64').toString('utf8')).predicateType ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // "https://github.com/owner/repo/.github/workflows/gate.yml@refs/heads/main" -> "owner/repo"
@@ -96,13 +121,34 @@ export function evaluateVsas(results, image, { signer, policyName, maxAgeDays, n
 }
 
 export async function checkApproval(image, options, { run, bin, timeoutMs = 120_000 }) {
-  const result = await run(bin, vsaArgs(image, options), { timeoutMs });
+  const listed = await run(bin, listArgs(image, options), { timeoutMs });
+  if (!listed.ok) {
+    if (/HTTP 404/.test(listed.stderr)) return { verdict: 'DENY', reasons: ['no attestations found for this digest'] };
+    return { verdict: 'ERROR', reasons: [`${listed.failure}: ${lastLines(listed.stderr)}`.trim()] };
+  }
+
+  let bundles;
+  try {
+    bundles = vsaBundles(JSON.parse(listed.stdout));
+  } catch {
+    return { verdict: 'ERROR', reasons: ['could not parse the attestations listing'] };
+  }
+  if (bundles.length === 0) return { verdict: 'DENY', reasons: ['no VSA found for this digest'] };
+
+  const dir = await mkdtemp(join(tmpdir(), 'releaseguard-'));
+  let result;
+  try {
+    const bundlePath = join(dir, 'vsa.jsonl');
+    await writeFile(bundlePath, `${bundles.map((bundle) => JSON.stringify(bundle)).join('\n')}\n`);
+    result = await run(bin, vsaArgs(image, { ...options, bundlePath }), { timeoutMs });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 
   if (!result.ok) {
-    const detail = result.stderr.trim().split('\n').slice(-3).join(' ');
     if (NOT_FOUND.test(result.stderr)) return { verdict: 'DENY', reasons: ['no VSA found for this digest'] };
-    if (VERIFY_FAILED.test(result.stderr)) return { verdict: 'DENY', reasons: [`VSA signature did not verify: ${detail}`] };
-    return { verdict: 'ERROR', reasons: [`${result.failure}: ${detail}`.trim()] };
+    if (VERIFY_FAILED.test(result.stderr)) return { verdict: 'DENY', reasons: [`VSA signature did not verify: ${lastLines(result.stderr)}`] };
+    return { verdict: 'ERROR', reasons: [`${result.failure}: ${lastLines(result.stderr)}`.trim()] };
   }
 
   try {
@@ -110,4 +156,8 @@ export async function checkApproval(image, options, { run, bin, timeoutMs = 120_
   } catch {
     return { verdict: 'ERROR', reasons: ['could not parse gh attestation output'] };
   }
+}
+
+function lastLines(text) {
+  return text.trim().split('\n').slice(-3).join(' ');
 }

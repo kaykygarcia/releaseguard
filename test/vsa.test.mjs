@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildVsa, checkApproval, evaluateVsas, signerRepository, vsaArgs } from '../src/vsa.mjs';
+import { buildVsa, checkApproval, evaluateVsas, listArgs, signerRepository, vsaArgs, vsaBundles } from '../src/vsa.mjs';
 import { DIGEST, GATE_SIGNER, IMAGE, OTHER_DIGEST, vsa } from './helpers.mjs';
 
 const OPTIONS = { attestationsRepo: 'kaykygarcia/releaseguard', signer: GATE_SIGNER };
@@ -60,19 +60,34 @@ test('policy name and maximum age are enforced when requested', () => {
   assert.equal(evaluateVsas([vsa()], IMAGE, { ...OPTIONS, maxAgeDays: 3, now }).verdict, 'DENY');
 });
 
-test('gh is asked for VSAs from the signer repository only', () => {
-  const args = vsaArgs(IMAGE, OPTIONS);
+test('gh lists attestations unfiltered and verifies only the VSA bundles', () => {
+  assert.deepEqual(listArgs(IMAGE, OPTIONS), ['api', `repos/kaykygarcia/releaseguard/attestations/${IMAGE.digest}?per_page=100`]);
+
+  const args = vsaArgs(IMAGE, { ...OPTIONS, bundlePath: '/tmp/vsa.jsonl' });
   assert.deepEqual(args.slice(args.indexOf('--signer-repo'), args.indexOf('--signer-repo') + 2), ['--signer-repo', 'kaykygarcia/releaseguard']);
+  assert.deepEqual(args.slice(args.indexOf('--bundle'), args.indexOf('--bundle') + 2), ['--bundle', '/tmp/vsa.jsonl']);
   assert.ok(args.includes('https://slsa.dev/verification_summary/v1'));
   assert.equal(signerRepository(GATE_SIGNER), 'kaykygarcia/releaseguard');
   assert.throws(() => signerRepository('kaykygarcia/releaseguard'));
+
+  const encode = (predicateType) => ({ bundle: { dsseEnvelope: { payload: Buffer.from(JSON.stringify({ predicateType })).toString('base64') } } });
+  const listing = { attestations: [encode('https://slsa.dev/provenance/v1'), encode('https://slsa.dev/verification_summary/v1'), { bundle: null }] };
+  assert.equal(vsaBundles(listing).length, 1);
 });
 
 test('a missing VSA denies, a broken lookup is an error', async () => {
-  const fakeRun = (stderr) => async () => ({ ok: false, failure: 'gh exited with code 1', stdout: '', stderr });
-  const options = (stderr) => ({ run: fakeRun(stderr), bin: 'gh' });
+  const fakeRun = (listing) => async (_bin, args) => {
+    if (args[0] !== 'api') return { ok: true, stdout: JSON.stringify([vsa()]), stderr: '' };
+    return listing;
+  };
+  const options = (listing) => ({ run: fakeRun(listing), bin: 'gh' });
+  const failed = (stderr) => ({ ok: false, failure: 'gh exited with code 1', stdout: '', stderr });
+  const listed = (attestations) => ({ ok: true, stdout: JSON.stringify({ attestations }), stderr: '' });
+  const vsaBundle = { bundle: { dsseEnvelope: { payload: Buffer.from(JSON.stringify(vsa().verificationResult.statement)).toString('base64') } } };
 
-  assert.equal((await checkApproval(IMAGE, OPTIONS, options('Error: no attestations found'))).verdict, 'DENY');
-  assert.equal((await checkApproval(IMAGE, OPTIONS, options('dial tcp: i/o timeout'))).verdict, 'ERROR');
-  assert.equal((await checkApproval(IMAGE, OPTIONS, options('Error: HTTP 404: Not Found (https://ghcr.io/v2/x/manifests/y)'))).verdict, 'ERROR');
+  assert.equal((await checkApproval(IMAGE, OPTIONS, options(failed('gh: Not Found (HTTP 404)')))).verdict, 'DENY');
+  assert.equal((await checkApproval(IMAGE, OPTIONS, options(listed([])))).verdict, 'DENY');
+  assert.equal((await checkApproval(IMAGE, OPTIONS, options(failed('dial tcp: i/o timeout')))).verdict, 'ERROR');
+  assert.equal((await checkApproval(IMAGE, OPTIONS, options({ ok: true, stdout: 'not json', stderr: '' }))).verdict, 'ERROR');
+  assert.equal((await checkApproval(IMAGE, OPTIONS, options(listed([vsaBundle])))).verdict, 'ALLOW');
 });
