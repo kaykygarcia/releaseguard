@@ -38,7 +38,7 @@ test('exit 0 and a complete report when every check passes', async () => {
   assert.equal(report.image.digest, DIGEST);
   assert.equal(report.checks.sbom.components, 1);
   assert.match(report.policy.sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(report.tools, { gh: '0.0.0-fake', trivy: '0.0.0-fake' });
+  assert.deepEqual(report.tools, { gh: '0.0.0-fake', trivy: '0.0.0-fake', trivyDb: '2026-12-14T06:00:00Z' });
 });
 
 test('exit 1 for missing provenance or a blocking vulnerability', async () => {

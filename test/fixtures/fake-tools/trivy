@@ -4,7 +4,7 @@ import { LODASH_HIGH, trivyReport } from '../../helpers.mjs';
 
 const args = process.argv.slice(2);
 if (args[0] === '--version') {
-  console.log(JSON.stringify({ Version: '0.0.0-fake' }));
+  console.log(JSON.stringify({ Version: '0.0.0-fake', VulnerabilityDB: { Version: 2, UpdatedAt: '2026-12-14T06:00:00Z' } }));
   process.exit(0);
 }
 

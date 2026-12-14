@@ -16,13 +16,15 @@ async function toolVersions(run, bins) {
     run(bins.gh, ['--version'], { timeoutMs: 10_000 }),
     run(bins.trivy, ['--version', '--format', 'json'], { timeoutMs: 10_000 }),
   ]);
-  let trivyVersion = null;
+  let trivyInfo = {};
   try {
-    trivyVersion = JSON.parse(trivy.stdout).Version ?? null;
+    trivyInfo = JSON.parse(trivy.stdout);
   } catch {}
   return {
     gh: gh.ok ? (/gh version (\S+)/.exec(gh.stdout)?.[1] ?? null) : null,
-    trivy: trivy.ok ? trivyVersion : null,
+    trivy: trivy.ok ? (trivyInfo.Version ?? null) : null,
+    // The same digest can pass today and fail tomorrow: the database snapshot explains why.
+    trivyDb: trivy.ok ? (trivyInfo.VulnerabilityDB?.UpdatedAt ?? null) : null,
   };
 }
 
@@ -33,11 +35,12 @@ export async function evaluate({ image, policy, policySha256, sbomPath, run, bin
     const sbom = await generateSbom(image, sbomPath, { run, bin: bins.trivy, timeoutMs: 660_000 });
     return { vulnerabilities, sbom };
   };
-  const [provenance, { vulnerabilities, sbom }, tools] = await Promise.all([
+  const [provenance, { vulnerabilities, sbom }] = await Promise.all([
     checkProvenance(image, policy, { run, bin: bins.gh, timeoutMs: 120_000 }),
     trivyChecks(),
-    toolVersions(run, bins),
   ]);
+  // After the scans, so the database Trivy reports is the one it just used.
+  const tools = await toolVersions(run, bins);
   const checks = { provenance, vulnerabilities, sbom };
 
   return {
