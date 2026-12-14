@@ -52,3 +52,26 @@ export const LODASH_HIGH = {
 };
 
 export const LODASH_MEDIUM = { ...LODASH_HIGH, VulnerabilityID: 'CVE-2020-28500', Severity: 'MEDIUM' };
+
+export const GATE_SIGNER = 'https://github.com/kaykygarcia/releaseguard/.github/workflows/gate.yml@refs/heads/main';
+export const POLICY_URI = 'https://github.com/kaykygarcia/releaseguard/blob/c0ffee/policy/policy.json';
+
+export function vsa(digest = DIGEST, { result = 'PASSED', timeVerified = '2026-12-14T10:00:00.000Z', signer = GATE_SIGNER, policyUri = POLICY_URI } = {}) {
+  return {
+    verificationResult: {
+      statement: {
+        subject: [{ name: 'ghcr.io/kaykygarcia/releaseguard-demo', digest: { sha256: digest.replace('sha256:', '') } }],
+        predicateType: 'https://slsa.dev/verification_summary/v1',
+        predicate: {
+          verifier: { id: signer },
+          timeVerified,
+          resourceUri: `ghcr.io/kaykygarcia/releaseguard-demo@${digest}`,
+          policy: { uri: policyUri, digest: { sha256: 'f'.repeat(64) } },
+          verificationResult: result,
+          verifiedLevels: result === 'PASSED' ? ['SLSA_BUILD_LEVEL_2'] : ['FAILED'],
+        },
+      },
+      signature: { certificate: { buildSignerURI: signer, issuer: 'https://token.actions.githubusercontent.com' } },
+    },
+  };
+}

@@ -1,0 +1,13 @@
+{
+  "version": "1",
+  "provenance": {
+    "repository": "kaykygarcia/academy-preview-api",
+    "signerWorkflow": "kaykygarcia/academy-preview-api/.github/workflows/preview-controller.yml",
+    "sourceRef": "refs/heads/main"
+  },
+  "vulnerabilities": {
+    "blockSeverities": ["CRITICAL", "HIGH"],
+    "ignoreUnfixed": false,
+    "exceptions": []
+  }
+}

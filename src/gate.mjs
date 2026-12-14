@@ -26,7 +26,7 @@ async function toolVersions(run, bins) {
   };
 }
 
-export async function evaluate({ image, policy, policySha256, sbomPath, run, bins, now = new Date() }) {
+export async function evaluate({ image, policy, policySha256, sbomPath, run, bins, version = null, now = new Date() }) {
   // Trivy runs sequentially: concurrent runs contend for the same cache lock.
   const trivyChecks = async () => {
     const vulnerabilities = await checkVulnerabilities(image, policy, { run, bin: bins.trivy, timeoutMs: 660_000, now });
@@ -42,6 +42,7 @@ export async function evaluate({ image, policy, policySha256, sbomPath, run, bin
 
   return {
     schemaVersion: 1,
+    version,
     decision: decide(checks),
     image,
     policy: { version: policy.version, sha256: policySha256 },

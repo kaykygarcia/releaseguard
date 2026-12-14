@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { attestation } from '../../helpers.mjs';
+import { attestation, vsa } from '../../helpers.mjs';
 
 const args = process.argv.slice(2);
 if (args[0] === '--version') {
@@ -8,6 +8,23 @@ if (args[0] === '--version') {
 }
 
 const digest = args[2].split('@')[1];
+
+if (args[args.indexOf('--predicate-type') + 1] === 'https://slsa.dev/verification_summary/v1') {
+  const later = { timeVerified: '2026-12-15T10:00:00.000Z' };
+  switch (process.env.FAKE_VSA ?? 'passed') {
+    case 'passed':
+      console.log(JSON.stringify([vsa(digest)]));
+      break;
+    case 'revoked':
+      console.log(JSON.stringify([vsa(digest), vsa(digest, { ...later, result: 'FAILED' })]));
+      break;
+    case 'none':
+      console.error('Error: no attestations found for subject');
+      process.exit(1);
+  }
+  process.exit(0);
+}
+
 switch (process.env.FAKE_GH ?? 'pass') {
   case 'pass':
     console.log(JSON.stringify([attestation(digest)]));

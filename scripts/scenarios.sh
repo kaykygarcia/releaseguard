@@ -2,6 +2,9 @@
 set -euo pipefail
 
 : "${CANDIDATE:?}" "${APPROVED:?}" "${GOOD:?}" "${VULNERABLE:?}" "${UNATTESTED:?}" "${GITHUB_SHA:?}"
+: "${GITHUB_REPOSITORY:?}" "${GITHUB_REF:?}"
+
+SIGNER="https://github.com/$GITHUB_REPOSITORY/.github/workflows/gate.yml@$GITHUB_REF"
 
 mkdir -p evidence
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
@@ -38,6 +41,12 @@ absent_from_approved() {
   grep -qiE 'manifest unknown|not found' <<< "$output"
 }
 
+check_vsa() {
+  local name=$1 image=$2 signer=${3:-$SIGNER}
+  node bin/releaseguard.mjs check --image "$image" --attestations-repo "$GITHUB_REPOSITORY" \
+    --signer "$signer" --output "evidence/$name.check.json"
+}
+
 check_reason() {
   local report=$1 check=$2
   test "$(jq -r ".checks.$check.status" "$report")" = fail
@@ -58,6 +67,13 @@ expect promote-swapped-digest 1 node scripts/assert-approved.mjs evidence/good.j
 expect approved-registry-has-good 0 test "$(skopeo inspect --format '{{.Digest}}' "docker://$APPROVED:${GITHUB_SHA::12}")" = "$GOOD"
 expect approved-registry-lacks-vulnerable 0 absent_from_approved "$VULNERABLE"
 expect approved-registry-lacks-unattested 0 absent_from_approved "$UNATTESTED"
+
+# The signed decision is bound to the digest, so it is found from the approved package too.
+expect vsa-approved-digest-allowed 0 check_vsa approved "$APPROVED@$GOOD"
+expect vsa-rejected-digest-denied 1 check_vsa vulnerable "$CANDIDATE@$VULNERABLE"
+expect vsa-ungated-digest-denied 1 check_vsa unattested "$CANDIDATE@$UNATTESTED"
+expect vsa-other-signer-denied 1 check_vsa other-signer "$CANDIDATE@$GOOD" \
+  "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures scenario(s) did not behave as expected"
