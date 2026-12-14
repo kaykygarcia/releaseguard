@@ -15,7 +15,10 @@ export function buildVsa(report, { verifierId, policyUri }) {
   return {
     verifier: {
       id: verifierId,
-      version: { releaseguard: report.version ?? 'unknown', ...withoutNulls(report.tools) },
+      version: {
+        releaseguard: report.version ?? 'unknown',
+        ...withoutNulls({ gh: report.tools?.gh, trivy: report.tools?.trivy, 'trivy-db': report.tools?.trivyDb }),
+      },
     },
     timeVerified: report.evaluatedAt,
     resourceUri: report.image.ref,

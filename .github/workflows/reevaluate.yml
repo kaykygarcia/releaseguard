@@ -1,0 +1,141 @@
+name: Re-evaluate approved images
+
+# An approval is only as good as the vulnerability database it was checked against.
+# Every day this re-runs the gate on everything in the approved repository. A digest that
+# now fails gets a FAILED VSA, which is newer than its PASSED one, so `releaseguard check`
+# denies it from then on. Nothing is deleted from the registry.
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: reevaluate
+  cancel-in-progress: false
+
+env:
+  APPROVED: ghcr.io/${{ github.repository_owner }}/releaseguard-demo-approved
+
+jobs:
+  list:
+    name: List approved digests
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      digests: ${{ steps.list.outputs.digests }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: list
+        run: |
+          # Promotion tags are the first 12 characters of a commit SHA. Anything else is ignored.
+          tags=$(skopeo list-tags "docker://$APPROVED" | jq -r '.Tags[]' | grep -E '^[0-9a-f]{12}$' || true)
+          digests=$(for tag in $tags; do
+            skopeo inspect --format '{{.Digest}}' "docker://$APPROVED:$tag"
+          done | sort -u | grep -E '^sha256:[a-f0-9]{64}$' || true)
+          json=$(printf '%s\n' $digests | jq -R . | jq -cs 'map(select(length > 0))')
+          echo "digests=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length <<< "$json")" >> "$GITHUB_OUTPUT"
+          echo "Approved digests: $(jq length <<< "$json")" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: Gate
+    needs: list
+    if: needs.list.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        digest: ${{ fromJSON(needs.list.outputs.digests) }}
+    permissions:
+      contents: read
+      packages: read
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/gate.yml
+    with:
+      image: ghcr.io/${{ github.repository_owner }}/releaseguard-demo-approved@${{ matrix.digest }}
+      # Only sign when the verdict changed, so a quiet day adds no attestations.
+      sign: changed
+      fail-on-reject: false
+
+  report:
+    name: Report revoked digests
+    needs: [list, gate]
+    if: always() && needs.list.outputs.count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGESTS: ${{ needs.list.outputs.digests }}
+          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/gate.yml@refs/heads/main
+        run: |
+          : > denied.md
+          errors=0
+          for digest in $(jq -r '.[]' <<< "$DIGESTS"); do
+            set +e
+            node bin/releaseguard.mjs check --image "$APPROVED@$digest" \
+              --attestations-repo "$GITHUB_REPOSITORY" --signer "$SIGNER" --output check.json
+            code=$?
+            set -e
+            case $code in
+              0) ;;
+              1) echo "- \`$digest\`: $(jq -r '.reasons | join("; ")' check.json)" >> denied.md ;;
+              *) errors=$((errors + 1)) ;;
+            esac
+          done
+          echo "denied=$(grep -c . denied.md || true)" >> "$GITHUB_OUTPUT"
+          echo "errors=$errors" >> "$GITHUB_OUTPUT"
+          { echo "## Denied approved digests"; cat denied.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      # One open issue at a time, rewritten on every run, closed when the list is empty.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DENIED: ${{ steps.check.outputs.denied }}
+          ERRORS: ${{ steps.check.outputs.errors }}
+          GATE: ${{ needs.gate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="ReleaseGuard: approved images that no longer pass"
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=releaseguard&per_page=100" \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ "$DENIED" -gt 0 ]; then
+            {
+              echo "These digests are in \`$APPROVED\` but their newest signed decision is a denial."
+              echo "Deploys that run \`releaseguard check\` refuse them. Rebuild or add a justified exception."
+              echo
+              cat denied.md
+              echo
+              echo "Run: $RUN_URL"
+            } > body.md
+            if [ -n "$number" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -F body=@body.md > /dev/null
+            else
+              gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -F body=@body.md -f 'labels[]=releaseguard' > /dev/null
+            fi
+          elif [ -n "$number" ] && [ "$GATE" = success ] && [ "$ERRORS" = 0 ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=closed \
+              -f state_reason=completed > /dev/null
+          fi
+          # A gate that errored never signs anything, so its digest keeps the old verdict. Make that visible.
+          test "$GATE" = success
+          test "$ERRORS" = 0
